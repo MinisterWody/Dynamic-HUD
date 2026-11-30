@@ -475,14 +475,32 @@ static bool build_game_file_path(const char*relative,char*out,SIZE_T cap){
     SIZE_T i=0;while(relative[i]&&cut+i+1<cap){out[cut+i]=relative[i];++i;}if(relative[i])return false;out[cut+i]=0;return true;
 }
 
+// Fault-tolerant reads go straight to ReadProcessMemory on our own process. The kernel copies under its own
+// exception handling and reports a failure instead of faulting when any byte is uncommitted or unreadable, so
+// no VirtualQuery pre-check is needed. VirtualQuery was the main per-frame cost of the plugin: it returns the
+// extent of the whole region around the address, and the kernel finds that extent by walking the region's
+// pages, so its cost grows with the region's size, and the game's heap regions are large. Unlike that
+// check, a read cannot recognise a PAGE_GUARD page in advance (touching one turns its guard status off); none
+// of the memory read here is guard-page memory such as a thread stack. The write and executable checks below
+// still use VirtualQuery: they run only when a gate is applied, reasserted or released.
+static const u64 kReadProbePageSize=0x1000ULL;
+static bool read_process_bytes(const void*a,void*out,SIZE_T n){
+    if(g_perfTelemetryEnabled)++g_perfReadProcessCalls;
+    SIZE_T got=0;
+    return ReadProcessMemory(g_process,a,out,n,&got)&&got==n;
+    }
+// Readable means every page the range touches can be read; each page is probed with a one-byte read.
 static bool is_readable_process_range(const void*a,SIZE_T n){if(!a||!n)return false;
-    if(g_perfTelemetryEnabled)++g_perfVirtualQueryCalls;
-    MemoryBasicInformation mbi={};
-    if(VirtualQuery(a,&mbi,sizeof(mbi))!=sizeof(mbi))return false;
-    if(mbi.state!=MEM_COMMIT||(mbi.protect&(PAGE_NOACCESS|PAGE_GUARD))!=0)return false;
-    u64 start=(u64)a,base=(u64)mbi.baseAddress;
-    if(start<base||mbi.regionSize==0||base>~0ULL-mbi.regionSize||start>~0ULL-n)return false;
-    return start+n<=base+mbi.regionSize;
+    u64 start=(u64)a;
+    if(start>~0ULL-n)return false;
+    u64 lastPage=(start+n-1u)&~(kReadProbePageSize-1u);
+    for(u64 at=start;;){
+        u8 probe=0;
+        if(!read_process_bytes((const void*)at,&probe,1u))return false;
+        u64 page=at&~(kReadProbePageSize-1u);
+        if(page>=lastPage)return true;
+        at=page+kReadProbePageSize;
+        }
     }
 static bool is_writable_process_range(const void*a,SIZE_T n){if(!a||!n)return false;
     if(g_perfTelemetryEnabled)++g_perfVirtualQueryCalls;
@@ -507,11 +525,9 @@ static bool safe_write_u8(void*a,u8 value){if(!is_writable_process_range(a,1u))r
 static bool safe_read_bytes(const void*a,void*out,SIZE_T n){bool perf=g_perfTelemetryEnabled;
     if(perf){++g_perfSafeReadCalls;
     g_perfSafeReadBytes+=(u64)n;
-    }if(!a||!out||!n||!is_readable_process_range(a,n)){if(perf)++g_perfSafeReadFailures;
+    }if(!a||!out||!n||(u64)a>~0ULL-n){if(perf)++g_perfSafeReadFailures;
     return false;
-    }SIZE_T got=0;
-    if(perf)++g_perfReadProcessCalls;
-    bool ok=ReadProcessMemory(g_process,a,out,n,&got)&&got==n;
+    }bool ok=read_process_bytes(a,out,n);
     if(perf&&!ok)++g_perfSafeReadFailures;
     return ok;
     }
@@ -2070,7 +2086,8 @@ static void custom_runtime_drop_cached_value(CustomRuntimeState&rt){if(rt.cached
 static bool custom_gfx_get(const GFxValueLite&owner,const char*name,GFxValueLite*out){if(!out)return false;memset(out,0,sizeof(*out));if(!name||!owner.objectInterface||!owner.data.object||!g_addresses.gfxGetMember||!custom_gfx_is_objectish(owner))return false;return ((GFxGetMemberFn)g_addresses.gfxGetMember)(owner.objectInterface,owner.data.object,name,out,custom_gfx_is_display(owner));}
 static bool custom_gfx_invoke(const GFxValueLite&owner,const char*name,GFxValueLite*out,GFxValueLite*args,u32 count){if(out)memset(out,0,sizeof(*out));if(!name||!owner.objectInterface||!owner.data.object||!g_addresses.gfxInvoke||!custom_gfx_is_objectish(owner))return false;return ((GFxInvokeFn)g_addresses.gfxInvoke)(owner.objectInterface,owner.data.object,out,name,args,(u64)count,custom_gfx_is_display(owner));}
 static bool custom_gfx_number(const GFxValueLite&v,double*out){if(!out)return false;switch(custom_gfx_base_type(v)){case kGFxTypeInt:*out=(double)v.data.s32v;return true;case kGFxTypeUInt:*out=(double)v.data.u32v;return true;case kGFxTypeNumber:*out=v.data.number;return true;default:return false;}}
-static bool custom_copy_readable_cstr(const char*src,char*out,SIZE_T cap){if(!src||!out||cap<2u)return false;out[0]=0;MemoryBasicInformation mbi={};if(VirtualQuery(src,&mbi,sizeof(mbi))!=sizeof(mbi)||mbi.state!=MEM_COMMIT||(mbi.protect&(PAGE_NOACCESS|PAGE_GUARD))!=0)return false;u64 start=(u64)src,base=(u64)mbi.baseAddress,end=base+mbi.regionSize;if(start<base||start>=end)return false;SIZE_T max=(SIZE_T)(end-start);if(max>cap-1u)max=cap-1u;for(SIZE_T i=0;i<max;++i){char c=src[i];out[i]=c;if(!c)return i>0u;}out[max]=0;return out[0]!=0;}
+// Copies page by page through read_process_bytes; the copy stops at the first unreadable page, as it used to at the end of the readable region.
+static bool custom_copy_readable_cstr(const char*src,char*out,SIZE_T cap){if(!src||!out||cap<2u)return false;out[0]=0;SIZE_T max=cap-1u,done=0;while(done<max){u64 at=(u64)src+done;SIZE_T chunk=(SIZE_T)(kReadProbePageSize-(at&(kReadProbePageSize-1u)));if(chunk>max-done)chunk=max-done;if(!read_process_bytes((const void*)at,out+done,chunk))break;for(SIZE_T i=0;i<chunk;++i)if(!out[done+i])return done+i>0u;done+=chunk;}out[done]=0;return out[0]!=0;}
 static bool custom_gfx_string(const GFxValueLite&v,char*out,SIZE_T cap){if(!out||cap<2u||custom_gfx_base_type(v)!=kGFxTypeString)return false;const char*src=0;if(custom_gfx_is_managed(v)){if(!v.data.managedString||!safe_read(v.data.managedString,&src))return false;}else src=v.data.string;return custom_copy_readable_cstr(src,out,cap);}
 static bool custom_fixed_string_copy(const FixedStringRef&ref,char*out,SIZE_T cap){if(!out||cap<2u)return false;out[0]=0;void*entry=ref.data;if(!entry)return false;for(u32 depth=0;depth<4u;++depth){u32 state=0;if(!safe_read((u8*)entry+8u,&state))return false;if(!(state&0x4000u))return custom_copy_readable_cstr((const char*)((u8*)entry+0x18u),out,cap);void*next=0;if(!safe_read((u8*)entry+0x10u,&next)||!next||next==entry)return false;entry=next;}return false;}
 static bool custom_generated_name(const char*s){if(!s)return true;const char*p="instance";u32 i=0;while(p[i]&&s[i]==p[i])++i;if(p[i])return false;if(!s[i])return false;for(;s[i];++i)if(s[i]<'0'||s[i]>'9')return false;return true;}
@@ -2165,7 +2182,7 @@ static void button_hints_after_advance(void*menu,bool perfSample){
     button_hints_log_transition(wantHidden?"HIDE":"RELEASE",menu);
 }
 struct CustomMenuStackLite{void**entries;u32 capacity;u32 pad0C;u32 count;u32 pad14;};
-static bool custom_find_active_menu(const char*menuName,void**outMenu){if(outMenu)*outMenu=0;if(!menuName||!outMenu||!g_addresses.uiSingleton)return false;void*ui=0;if(!safe_read((void*)g_addresses.uiSingleton,&ui)||!ui)return false;CustomMenuStackLite stack={};if(!safe_read((u8*)ui+0x190u,&stack)||!stack.entries||stack.count>64u||stack.capacity<stack.count||stack.capacity>256u||!is_readable_process_range(stack.entries,(SIZE_T)stack.count*sizeof(void*)))return false;for(u32 i=0;i<stack.count;++i){void*menu=0;if(!safe_read(stack.entries+i,&menu)||!menu)continue;FixedStringRef nameRef={};if(!safe_read((u8*)menu+0x50u,&nameRef))continue;char name[96]={};if(!custom_fixed_string_copy(nameRef,name,sizeof(name))||!str_ieq(name,menuName))continue;*outMenu=menu;return true;}return false;}
+static bool custom_find_active_menu(const char*menuName,void**outMenu){if(outMenu)*outMenu=0;if(!menuName||!outMenu||!g_addresses.uiSingleton)return false;void*ui=0;if(!safe_read((void*)g_addresses.uiSingleton,&ui)||!ui)return false;CustomMenuStackLite stack={};if(!safe_read((u8*)ui+0x190u,&stack)||!stack.entries||stack.count>64u||stack.capacity<stack.count||stack.capacity>256u||!stack.count)return false;void*entries[64];if(!safe_read_bytes(stack.entries,entries,(SIZE_T)stack.count*sizeof(void*)))return false;for(u32 i=0;i<stack.count;++i){void*menu=entries[i];if(!menu)continue;FixedStringRef nameRef={};if(!safe_read((u8*)menu+0x50u,&nameRef))continue;char name[96]={};if(!custom_fixed_string_copy(nameRef,name,sizeof(name))||!str_ieq(name,menuName))continue;*outMenu=menu;return true;}return false;}
 static bool custom_get_menu_stage(const char*menuName,GFxValueLite*out){if(!menuName||!out)return false;memset(out,0,sizeof(*out));void*menu=0;if(!custom_find_active_menu(menuName,&menu))return false;GFxValueLite stage={};if(!safe_read((u8*)menu+0x20u,&stage)||!custom_gfx_is_objectish(stage))return false;*out=stage;return true;}
 static bool custom_target_prefix(const char*target,const char*candidate){if(!target||!candidate)return false;SIZE_T i=0;while(candidate[i]){if(target[i]!=candidate[i])return false;++i;}return target[i]==0||target[i]=='.';}
 static bool custom_source_eq(const char*a,const char*b){if(!a||!b)return false;for(;;){char ca=ascii_lower(*a++),cb=ascii_lower(*b++);if(ca=='/')ca='\\';if(cb=='/')cb='\\';if(ca!=cb)return false;if(!ca)return true;}}
