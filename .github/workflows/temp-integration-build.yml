@@ -18,13 +18,29 @@ jobs:
           ref: integration/perf-address-library
           fetch-depth: 0
 
-      - name: Build DynamicHUD.dll
-        shell: cmd
+      - name: Build twice and verify determinism
+        shell: pwsh
         run: |
-          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
-          where clang-cl
-          where lld-link
-          call Plugin\build_plugin.cmd
+          $env:PATH = "C:\Program Files\LLVM\bin;" + $env:PATH
+          where.exe clang-cl
+          where.exe lld-link
+
+          cmd /c "Plugin\build_plugin.cmd"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "Plugin\Built\DynamicHUD.dll" "$env:RUNNER_TEMP\DynamicHUD-first.dll"
+
+          Remove-Item "Plugin\build" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "Plugin\Built\DynamicHUD.dll" -Force -ErrorAction SilentlyContinue
+
+          cmd /c "Plugin\build_plugin.cmd"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $first = (Get-FileHash "$env:RUNNER_TEMP\DynamicHUD-first.dll" -Algorithm SHA256).Hash.ToLower()
+          $second = (Get-FileHash "Plugin\Built\DynamicHUD.dll" -Algorithm SHA256).Hash.ToLower()
+          Write-Host "FIRST_SHA256=$first"
+          Write-Host "SECOND_SHA256=$second"
+          if ($first -ne $second) { throw "Non-deterministic DynamicHUD.dll rebuild" }
+          Write-Host "BYTE_IDENTICAL=YES"
 
       - name: Commit integrated binary
         shell: pwsh
