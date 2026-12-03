@@ -2,6 +2,7 @@ LIBRARY KERNEL32.dll
 EXPORTS
     GetModuleHandleA
     GetModuleFileNameA
+    GetModuleFileNameW
     GetLastError
     GetFileAttributesA
     VirtualProtect
