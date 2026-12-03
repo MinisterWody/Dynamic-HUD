@@ -102,6 +102,7 @@ static const char*debug_level_name(DebugLogLevel v){return v==DebugLogLevel::Off
 extern "C" {
 __declspec(dllimport) HMODULE WINAPI GetModuleHandleA(const char* name);
 __declspec(dllimport) DWORD WINAPI GetModuleFileNameA(HMODULE module, char* path, DWORD size);
+__declspec(dllimport) DWORD WINAPI GetModuleFileNameW(HMODULE module, wchar_t* path, DWORD size);
 __declspec(dllimport) DWORD WINAPI GetLastError(void);
 __declspec(dllimport) DWORD WINAPI GetFileAttributesA(const char* path);
 __declspec(dllimport) BOOL WINAPI VirtualProtect(void* address, SIZE_T size, DWORD newProtect, DWORD* oldProtect);
@@ -324,6 +325,7 @@ static s64 perf_qpc();
 static void perf_add(PerfBucket&b,s64 start,s64 end);
 static ImageInfo g_image={};
 static AddressMapping g_addressChunk[4096]={};
+static wchar_t g_addressLibraryPath[4096]={};
 
 static SIZE_T str_len(const char*s){SIZE_T n=0;if(!s)return 0;while(s[n])++n;return n;}
 static bool str_eq(const char*a,const char*b){if(!a||!b)return false;SIZE_T i=0;for(;;++i){if(a[i]!=b[i])return false;if(!a[i])return true;}}
@@ -440,17 +442,24 @@ static void error_log_raw(const char*s){if(debug_errors_enabled())log_raw(s);}
 static void verbose_log_raw(const char*s){if(debug_verbose_enabled())log_raw(s);}
 static void verbose_log_hex(const char*prefix,u64 v){if(debug_verbose_enabled())log_hex(prefix,v);}
 
-static bool build_own_file_path(const char*name,char*out,SIZE_T cap){
-    if(!name||!out||cap<8||!g_module)return false;
-    DWORD n=GetModuleFileNameA(g_module,out,(DWORD)cap);if(!n||n>=cap)return false;
-    SIZE_T cut=n;while(cut>0&&out[cut-1]!='\\'&&out[cut-1]!='/')--cut;
-    SIZE_T i=0;while(name[i]&&cut+i+1<cap){out[cut+i]=name[i];++i;}if(name[i])return false;out[cut+i]=0;return true;
-}
-
 static bool append_path_text_w(wchar_t*out,SIZE_T cap,SIZE_T*pos,const wchar_t*text){
     if(!out||!pos||!text||cap==0u)return false;
     SIZE_T i=0;while(text[i]){if(*pos+1u>=cap)return false;out[(*pos)++]=text[i++];}
     out[*pos]=0;return true;
+}
+static bool append_ascii_path_text_w(wchar_t*out,SIZE_T cap,SIZE_T*pos,const char*text){
+    if(!out||!pos||!text||cap==0u)return false;
+    SIZE_T i=0;while(text[i]){unsigned char c=(unsigned char)text[i];if(c>0x7Fu||*pos+1u>=cap)return false;out[(*pos)++]=(wchar_t)c;++i;}
+    out[*pos]=0;return true;
+}
+static bool build_address_library_path(const char*fileName,wchar_t*out,SIZE_T cap){
+    if(!fileName||!out||cap<64u)return false;
+    DWORD n=GetModuleFileNameW(0,out,(DWORD)cap);if(!n||n>=cap)return false;
+    SIZE_T cut=n;while(cut>0&&out[cut-1]!=L'\\'&&out[cut-1]!=L'/')--cut;
+    if(cut==0u)return false;
+    out[cut]=0;SIZE_T p=cut;
+    if(!append_path_text_w(out,cap,&p,L"Data\\F4SE\\Plugins\\"))return false;
+    return append_ascii_path_text_w(out,cap,&p,fileName);
 }
 static bool build_f4se_log_path(const wchar_t*name,wchar_t*out,SIZE_T cap){
     if(!name||!out||cap<64u)return false;
@@ -780,10 +789,10 @@ static __declspec(noinline) bool load_address_table(){
     constexpr u32 count=(u32)(sizeof(specs)/sizeof(specs[0]));
     u32 requiredCount=0,wantedCount=0;for(u32 i=0;i<count;++i){if(specs[i].required)++requiredCount;if(specs[i].id)++wantedCount;}
     char fileName[64];if(!build_al_filename(g_runtimeVersion,fileName,sizeof(fileName))){error_log_line("[AddressLibrary] FAILED filename construction.");return false;}
-    char path[1024];if(!build_own_file_path(fileName,path,sizeof(path))){error_log_line("[AddressLibrary] FAILED plugin-directory path construction.");return false;}
-    char lb[512];SIZE_T lp=0;append_text(lb,&lp,"[AddressLibrary] database=");append_text(lb,&lp,fileName);line_end(lb,&lp);verbose_log_raw(lb);
-    HANDLE f=CreateFileA(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,0,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,0);
-        if(f==INVALID_HANDLE_VALUE){error_log_line("[AddressLibrary] FAILED to open matching database beside plugin DLL.");
+    if(!build_address_library_path(fileName,g_addressLibraryPath,sizeof(g_addressLibraryPath)/sizeof(g_addressLibraryPath[0]))){error_log_line("[AddressLibrary] FAILED canonical game Data path construction.");return false;}
+    char lb[512];SIZE_T lp=0;append_text(lb,&lp,"[AddressLibrary] lookup=GAME_DATA database=");append_text(lb,&lp,fileName);line_end(lb,&lp);verbose_log_raw(lb);
+    HANDLE f=CreateFileW(g_addressLibraryPath,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,0,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,0);
+        if(f==INVALID_HANDLE_VALUE){DWORD err=GetLastError();char b[384];SIZE_T p=0;append_text(b,&p,"[AddressLibrary] FAILED to open canonical Data\\F4SE\\Plugins database=");append_text(b,&p,fileName);append_text(b,&p," winError=");append_u64(b,&p,(u64)err);line_end(b,&p);error_log_raw(b);
         return false;
         }
     u64 entries=0;
