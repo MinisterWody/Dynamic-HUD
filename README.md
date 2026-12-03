@@ -35,13 +35,21 @@ Each supported HUD element can leave Dynamic HUD control off, use a permanent vi
 
 Automatic mode can use any combination of the following **Show While** conditions:
 
-|  |  |  |
-| --- | --- | --- |
-| Weapon Drawn | Weapon Holstered | Aiming |
-| Sprinting | Sneaking | Combat |
-| VATS | First Person | Third Person |
-| Power Armor | Radiation | Low Health |
-| Low AP | Activate | Command |
+- Weapon Drawn
+- Weapon Holstered
+- Aiming
+- Sprinting
+- Sneaking
+- Combat
+- VATS
+- First Person
+- Third Person
+- Power Armor
+- Radiation
+- Low Health
+- Low AP
+- Activate
+- Command
 
 Each element can also use a hide delay and an optional hotkey.
 
