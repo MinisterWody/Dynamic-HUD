@@ -2428,6 +2428,32 @@ static CustomSettingsSnapshot g_f4semfViewCustom={};
 static CustomSettingsSnapshot g_f4semfReloadCustom={};
 static volatile long g_f4semfViewValid=0;
 
+// Menu presentation order is intentionally independent from the native HUD slot order.
+// Never reorder g_hudComponents: those indices are part of Dynamic HUD's runtime/settings contract.
+static constexpr u32 kF4SEMFNormalDisplayOrder[kNormalHUDObjectCount]={
+    23u,28u,24u,19u,20u,12u,10u,7u,25u,11u,
+    26u,27u,4u,16u,13u,17u,0u,1u,21u,29u,
+    2u,3u,14u,18u,15u,8u,22u,5u,9u,6u
+};
+static_assert((u32)(sizeof(kF4SEMFNormalDisplayOrder)/sizeof(kF4SEMFNormalDisplayOrder[0]))==kNormalHUDObjectCount,
+              "F4SE Menu Framework display order must cover every normal HUD object");
+
+static const char* f4semf_custom_sort_name(const CustomElementSettings&e){
+    return e.name[0]?e.name:e.fileName;
+}
+static void f4semf_sort_custom_view(){
+    // Sort only the UI snapshot. Runtime CustomElements keep their existing deterministic file order.
+    for(u32 i=1u;i<g_f4semfViewCustom.count;++i){
+        CustomElementSettings hold=g_f4semfViewCustom.entries[i];
+        u32 j=i;
+        while(j>0u&&str_icompare(f4semf_custom_sort_name(g_f4semfViewCustom.entries[j-1u]),f4semf_custom_sort_name(hold))>0){
+            g_f4semfViewCustom.entries[j]=g_f4semfViewCustom.entries[j-1u];
+            --j;
+        }
+        g_f4semfViewCustom.entries[j]=hold;
+    }
+}
+
 static const char* kF4SEMFTriggerLabels[kConfigurableTriggerCount]={
     "Weapon Drawn","Weapon Holstered","Aiming","Sprinting","Sneaking","Combat","VATS",
     "First Person","Third Person","Low Health","Low Action Points","Activate","Command",
@@ -2471,6 +2497,7 @@ static void f4semf_reload_view(bool stage){
     read_custom_elements_from_disk(&g_f4semfReloadCustom);
     g_f4semfViewSettings=next;
     memcpy(&g_f4semfViewCustom,&g_f4semfReloadCustom,sizeof(g_f4semfViewCustom));
+    f4semf_sort_custom_view();
     atomic_store_long(&g_f4semfViewValid,1);
     atomic_store_long(&g_f4semfViewDirty,0);
     if(stage)stage_settings(next,g_f4semfReloadCustom);
@@ -2664,10 +2691,11 @@ static bool f4semf_try_register(){
     }
     f4semf_reload_view(false);
     g_f4semfAddSectionItem("Dynamic HUD/General",&f4semf_render_general);
-    for(u32 n=0;n<kNormalHUDObjectCount;++n){
-        char component[192]={};f4semf_sanitize_path_component(g_hudComponents[n].name,component,sizeof(component));
+    for(u32 order=0;order<kNormalHUDObjectCount;++order){
+        u32 slot=kF4SEMFNormalDisplayOrder[order];
+        char component[192]={};f4semf_sanitize_path_component(g_hudComponents[slot].name,component,sizeof(component));
         char path[320]={};SIZE_T p=0;append_text(path,&p,"Dynamic HUD/HUD Elements/");append_text(path,&p,component);
-        g_f4semfAddSectionItem(path,g_f4semfElementRenderers[n]);
+        g_f4semfAddSectionItem(path,g_f4semfElementRenderers[slot]);
     }
     for(u32 group=0;group<kPAGroupCount;++group){
         const char*display=kPAGroupDisplayNames[group]+14u;
