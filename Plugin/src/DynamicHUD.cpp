@@ -4819,6 +4819,8 @@ static bool install_hook_backend(){
 }
 static void request_lifecycle_reset(const char* reason,bool suspend){
     if(suspend)lifecycle_suspend_store_release(1);
+    _InterlockedExchange(&g_f4semfCaptureKind,0);
+    _InterlockedExchange(&g_f4semfCaptureIndex,-1);
     reset_hotkey_trigger_states();
     atomic_store_long(&g_lifecycleResetRequested,1);
     if(debug_verbose_enabled()){
@@ -4832,6 +4834,9 @@ static void request_lifecycle_reset(const char* reason,bool suspend){
 static void OnF4SEMessage(F4SEMessagingInterface::Message* message){
     if(!message)return;
     switch(message->type){
+        case kMessage_PostLoad:
+        case kMessage_PostPostLoad:
+            f4semf_try_register();break;
         case kMessage_PreLoadGame:
             drain_log_queue_sync();flush_log_file_sync();request_lifecycle_reset("PreLoadGame",true);break;
         case kMessage_PostLoadGame:
