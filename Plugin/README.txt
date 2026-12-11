@@ -63,7 +63,15 @@ The installed mod requires matching versions of:
 - Fallout 4
 - F4SE
 - Address Library for F4SE Plugins
-- Mod Configuration Menu
+
+For in-game configuration, F4SE Menu Framework and Mod Configuration Menu are
+both optional frontends. DynamicHUD.dll registers native F4SE Menu Framework
+pages when that framework is present; the bundled MCM files continue to provide
+the classic MCM UI. Both frontends read and write the same Dynamic HUD settings
+and may coexist.
+
+F4SE Menu Framework is resolved dynamically after F4SE plugin loading and is not
+a linked or hard runtime dependency.
 
 Address Library is a runtime dependency, not a build dependency. Dynamic HUD
 opens the database matching the running Fallout 4 version from the F4SE plugin
@@ -153,18 +161,23 @@ binding are updated together so their toggle state cannot drift.
 Settings and Hotkeys
 --------------------
 
-The canonical configuration is:
+The canonical defaults are:
 
     Data\MCM\Config\DynamicHUD\settings.ini
 
-MCM also writes user overrides under its normal settings directory. Dynamic HUD
-uses a blocking directory watcher and parses file changes away from the gameplay
-HUD path, then publishes cached settings to the runtime controller.
+User overrides are stored under the normal MCM settings directory:
 
-Per-element hotkeys are read from the cached settings. The Discover Modded HUD
-Elements action uses a standard MCM keybind and reads MCM's active Keybinds.json
-registration through the same settings path. Gameplay input handling itself does
-not perform settings-file I/O.
+    Data\MCM\Settings\DynamicHUD.ini
+
+The native F4SE Menu Framework frontend and classic MCM frontend share these
+settings. Native menu edits are written through the same INI-backed path and are
+staged into the existing runtime settings pipeline; MCM edits continue to be
+picked up by the same blocking directory watcher.
+
+Per-element hotkeys use Dynamic HUD's existing cached key + modifier format.
+The native F4SE Menu Framework frontend includes hotkey capture without creating
+a second framework-owned hotkey store. Gameplay input handling itself does not
+perform settings-file I/O.
 
 Custom HUD INIs are loaded from:
 
@@ -176,10 +189,11 @@ Changes to those files are live-reloaded while the game is running.
 Custom HUD Discovery
 --------------------
 
-Discovery is one-shot and dormant until its MCM keybind is pressed. It inspects
-active UI, writes new CustomElements INIs with CREATE_NEW semantics, and never
-overwrites an existing generated file. Standalone custom menus produce one
-configuration target per native menu.
+Discovery is one-shot and dormant until requested from the native F4SE Menu
+Framework button or the MCM keybind. It inspects active UI, writes new
+CustomElements INIs with CREATE_NEW semantics, and never overwrites an existing
+generated file. Standalone custom menus produce one configuration target per
+native menu.
 
 HUDMenu and PowerArmorHUDMenu are treated as native hosts rather than standalone
 custom menus. Known native host elements are filtered while supported addon
