@@ -14,7 +14,8 @@ Dynamic HUD controls visibility policy only. When it releases suppression, Bethe
 - Per-element **hide delay**
 - Per-element **hotkeys**
 - Synchronized toggle state when multiple elements share the same hotkey binding
-- Configuration through **Mod Configuration Menu**
+- Native configuration through **F4SE Menu Framework** when installed
+- Classic configuration through **Mod Configuration Menu** when installed
 
 ## Requirements
 
@@ -25,13 +26,21 @@ The installed mod requires matching versions of:
 | Fallout 4 | Supported game runtime |
 | F4SE | Native plugin loader/runtime interface |
 | Address Library for F4SE Plugins | Runtime address resolution |
-| Mod Configuration Menu | In-game configuration |
 
 Address Library is a **runtime dependency**, not a build dependency.
 
+For in-game configuration, Dynamic HUD supports either or both of these optional frontends:
+
+| Optional frontend | Behavior |
+| --- | --- |
+| F4SE Menu Framework | Native Dynamic HUD pages registered directly by `DynamicHUD.dll` |
+| Mod Configuration Menu | Classic MCM pages from the bundled MCM configuration |
+
+Both frontends use the same Dynamic HUD settings and can coexist. F4SE Menu Framework is detected dynamically at runtime and is not a hard dependency.
+
 ## HUD Control
 
-Each supported HUD element can leave Dynamic HUD control off, use a permanent visibility policy, or use automatic control through MCM.
+Each supported HUD element can leave Dynamic HUD control off, use a permanent visibility policy, or use automatic control through either supported configuration frontend.
 
 Automatic mode can use any combination of the following **Show While** conditions:
 
@@ -81,9 +90,15 @@ Button Hints suppression is independently configurable for:
 
 The feature targets the native button-hint holder and does not replace the underlying menus or input behavior.
 
+## Configuration Frontends
+
+When F4SE Menu Framework is installed, Dynamic HUD registers a native menu with **General**, alphabetized **HUD Elements**, **Power Armor**, and **Custom HUD Elements** pages. Settings are applied live through the same INI-backed settings path used by MCM.
+
+The native frontend also exposes CustomElements directly, including live editing, hotkey capture, and the **Discover Modded HUD Elements** action. MCM remains fully supported and may be installed alongside F4SE Menu Framework.
+
 ## Custom HUD Elements
 
-The MCM includes a **Discover Modded HUD Elements** hotkey. Press it while the relevant modded HUD elements are visible. Dynamic HUD performs a one-shot scan of active UI and writes disabled configuration INIs to:
+Use the native F4SE Menu Framework discovery button or the MCM **Discover Modded HUD Elements** hotkey while the relevant modded HUD elements are visible. Dynamic HUD performs a one-shot scan of active UI and writes disabled configuration INIs to:
 
 ```text
 Data\MCM\Config\DynamicHUD\CustomElements
@@ -101,7 +116,7 @@ Dynamic HUD writes its optional diagnostic log to:
 Documents\My Games\Fallout4\F4SE\DynamicHUD.log
 ```
 
-**Debug Log** and **Performance Telemetry** are controlled from MCM.
+**Debug Log** and **Performance Telemetry** are available from the supported configuration frontends.
 
 - Debug Log default: **Errors**
 - Performance Telemetry default: **Disabled**

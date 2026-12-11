@@ -101,6 +101,7 @@ static const char*debug_level_name(DebugLogLevel v){return v==DebugLogLevel::Off
 
 extern "C" {
 __declspec(dllimport) HMODULE WINAPI GetModuleHandleA(const char* name);
+__declspec(dllimport) void* WINAPI GetProcAddress(HMODULE module,const char* name);
 __declspec(dllimport) DWORD WINAPI GetModuleFileNameA(HMODULE module, char* path, DWORD size);
 __declspec(dllimport) DWORD WINAPI GetModuleFileNameW(HMODULE module, wchar_t* path, DWORD size);
 __declspec(dllimport) DWORD WINAPI GetLastError(void);
@@ -122,6 +123,7 @@ __declspec(dllimport) BOOL WINAPI QueryPerformanceCounter(s64* value);
 __declspec(dllimport) BOOL WINAPI QueryPerformanceFrequency(s64* value);
 __declspec(dllimport) u32 WINAPI GetPrivateProfileIntA(const char* section,const char* key,s32 defaultValue,const char* fileName);
 __declspec(dllimport) DWORD WINAPI GetPrivateProfileStringA(const char* section,const char* key,const char* defaultValue,char* returnedString,DWORD size,const char* fileName);
+__declspec(dllimport) BOOL WINAPI WritePrivateProfileStringA(const char* section,const char* key,const char* value,const char* fileName);
 __declspec(dllimport) HANDLE WINAPI FindFirstChangeNotificationA(const char* path,BOOL watchSubtree,DWORD notifyFilter);
 __declspec(dllimport) BOOL WINAPI FindNextChangeNotification(HANDLE changeHandle);
 __declspec(dllimport) BOOL WINAPI FindCloseChangeNotification(HANDLE changeHandle);
@@ -180,6 +182,8 @@ struct F4SEMessagingInterface {
     bool (*Dispatch)(u32 sender,u32 messageType,void* data,u32 dataLen,const char* receiver);
     void* (*GetEventDispatcher)(u32 dispatcherId);
 };
+static constexpr u32 kMessage_PostLoad=0u;
+static constexpr u32 kMessage_PostPostLoad=1u;
 static constexpr u32 kMessage_PreLoadGame=2u;
 static constexpr u32 kMessage_PostLoadGame=3u;
 static constexpr u32 kMessage_PreSaveGame=4u;
@@ -1130,6 +1134,7 @@ static volatile long g_hotkeyActive[kHUDObjectCount]={};
 static volatile long g_hotkeyPolicyDirty=0;
 static volatile long g_hotkeyInputRegistered=0;
 static volatile long g_customDiscoveryRequested=0;
+static volatile long g_f4semfViewDirty=1;
 static void* g_menuControls=0;
 static u32 g_requiredTriggerMask=0u;
 static u64 g_policyChanges=0;
@@ -1789,6 +1794,7 @@ static __declspec(noinline) void consume_pending_settings(){
     publish_hotkey_bindings(g_settings,g_customSettings,false);
     ++g_perfSettingsCommits;
     reset_policies_for_settings_change();
+    atomic_store_long(&g_f4semfViewDirty,1);
     if(!wasVerbose&&willVerbose)log_settings_snapshot("[Settings] applied",g_settings,g_customSettings);
 }
 static constexpr DWORD kWaitObject0=0u;
@@ -1834,6 +1840,18 @@ static bool start_settings_watcher(){
     verbose_log_line("[Settings] MCM directory watcher active; setting-file I/O isolated from HUD/gameplay paths.");
     return true;
 }
+
+// Optional F4SE Menu Framework hotkey-capture bridge.
+// The framework UI requests capture; the existing Fallout input handler records the next physical
+// keyboard press into atomics. Disk I/O remains on the menu-render path, never on gameplay input.
+static volatile long g_f4semfFrontendState=0; // 0=not registered, 1=ready, -1=framework present but incompatible
+static volatile long g_f4semfCaptureKind=0;   // 0=none, 1=built-in HUD object, 2=CustomElement
+static volatile long g_f4semfCaptureIndex=-1;
+static volatile long g_f4semfCapturedReady=0;
+static volatile long g_f4semfCapturedKind=0;
+static volatile long g_f4semfCapturedIndex=-1;
+static volatile long g_f4semfCapturedKey=0;
+static volatile long g_f4semfCapturedMods=0;
 
 // Native hotkey input stays entirely on the cached gameplay-input path.
 // MCM keyinput controls only capture/store per-object key-code strings in DynamicHUD.ini;
@@ -1902,6 +1920,21 @@ static void __fastcall hotkey_on_button(void*,const RawButtonEvent* event){
     if(key==0u||key>kMaxKeyboardKeyCode)return;
     if(event->value==0.0f||event->heldDownSecs!=0.0f)return; // initial press only
     u32 mods=current_hotkey_modifiers();
+
+    long captureKind=_InterlockedCompareExchange(&g_f4semfCaptureKind,0,0);
+    if(captureKind!=0){
+        if(is_hotkey_shift_code(key)||is_hotkey_ctrl_code(key)||is_hotkey_alt_code(key))return;
+        long captureIndex=_InterlockedExchange(&g_f4semfCaptureIndex,-1);
+        captureKind=_InterlockedExchange(&g_f4semfCaptureKind,0);
+        if(captureKind!=0&&captureIndex>=0){
+            _InterlockedExchange(&g_f4semfCapturedKind,captureKind);
+            _InterlockedExchange(&g_f4semfCapturedIndex,captureIndex);
+            _InterlockedExchange(&g_f4semfCapturedKey,(long)key);
+            _InterlockedExchange(&g_f4semfCapturedMods,(long)(mods&kHotkeyModMask));
+            _InterlockedExchange(&g_f4semfCapturedReady,1);
+        }
+        return;
+    }
 
     // Discovery uses a normal MCM hotkey registration. MCM owns assignment/conflict handling; this native
     // handler only consumes the cached registration during gameplay. A matching discovery press is reserved
@@ -2343,6 +2376,7 @@ static __declspec(noinline) void custom_discovery_run_once(){
     char (&message)[32768]=g_customDiscoveryMessageBuffer;memset(message,0,sizeof(message));SIZE_T mp=0;append_text(message,&mp,"Created INI files:\n\n");
     u32 written=0;if(count&&custom_make_directories()){for(u32 i=0;i<count;++i){if(custom_candidate_configured(g_customDiscoveryScratch[i]))continue;char created[320]={};if(custom_write_candidate_ini(g_customDiscoveryScratch[i],created,sizeof(created))){++written;append_text(message,&mp,created);append_char_cap(message,sizeof(message),&mp,'\n');}}}else if(count){log_line("[CustomHUD] discovery found candidates but could not prepare Data\\MCM\\Config\\DynamicHUD\\CustomElements.");}
     if(!written)append_text(message,&mp,"None");
+    if(written)atomic_store_long(&g_f4semfViewDirty,1);
     QueryPerformanceCounter(&end);u64 us=(g_qpcFreq>0&&end>=start)?(u64)(((end-start)*1000000LL)/g_qpcFreq):0u;char b[900];SIZE_T p=0;append_text(b,&p,"[CustomHUD] one-shot discovery complete menus=");append_u64(b,&p,menus);append_text(b,&p," candidates=");append_u64(b,&p,count);append_text(b,&p," filesWritten=");append_u64(b,&p,written);append_text(b,&p," elapsedUs=");append_u64(b,&p,us);append_text(b,&p,". Discovery is now idle.");line_end(b,&p);log_raw(b);
     if(custom_discovery_show_results(message)&&debug_verbose_enabled()){char mb[240];SIZE_T m=0;append_text(mb,&m,"[CustomHUD] discovery result message queued filesWritten=");append_u64(mb,&m,written);line_end(mb,&m);log_raw(mb);}
 }
@@ -2359,6 +2393,321 @@ static u64 g_paStateFailures=0u;
 // HookAdvance samples the native predicate once before policy evaluation; trigger sampling consumes this cache.
 static volatile long g_paTriggerStateKnown=0;
 static volatile long g_paTriggerStateActive=0;
+
+// -----------------------------------------------------------------------------
+// Optional native F4SE Menu Framework frontend
+// -----------------------------------------------------------------------------
+// This is a second UI over Dynamic HUD's existing MCM/INI settings model.
+// The framework is discovered after all F4SE plugins load; no framework import library or hard dependency exists.
+struct F4SEMFImVec2 { float x; float y; };
+using F4SEMFRenderFn=void (__stdcall*)();
+using F4SEMFAddSectionItemFn=void (*)(const char*,F4SEMFRenderFn);
+using F4SEMFCheckboxFn=bool (*)(const char*,bool*);
+using F4SEMFSliderIntFn=bool (*)(const char*,int*,int,int,const char*,int);
+using F4SEMFComboFn=bool (*)(const char*,int*,const char* const*,int,int);
+using F4SEMFSeparatorTextFn=void (*)(const char*);
+using F4SEMFTextUnformattedFn=void (*)(const char*,const char*);
+using F4SEMFButtonFn=bool (*)(const char*,F4SEMFImVec2);
+using F4SEMFSameLineFn=void (*)(float,float);
+using F4SEMFBeginDisabledFn=void (*)(bool);
+using F4SEMFEndDisabledFn=void (*)();
+
+static F4SEMFAddSectionItemFn g_f4semfAddSectionItem=0;
+static F4SEMFCheckboxFn g_f4semfCheckbox=0;
+static F4SEMFSliderIntFn g_f4semfSliderInt=0;
+static F4SEMFComboFn g_f4semfCombo=0;
+static F4SEMFSeparatorTextFn g_f4semfSeparatorText=0;
+static F4SEMFTextUnformattedFn g_f4semfTextUnformatted=0;
+static F4SEMFButtonFn g_f4semfButton=0;
+static F4SEMFSameLineFn g_f4semfSameLine=0;
+static F4SEMFBeginDisabledFn g_f4semfBeginDisabled=0;
+static F4SEMFEndDisabledFn g_f4semfEndDisabled=0;
+
+static HUDSettings g_f4semfViewSettings={};
+static CustomSettingsSnapshot g_f4semfViewCustom={};
+static CustomSettingsSnapshot g_f4semfReloadCustom={};
+static volatile long g_f4semfViewValid=0;
+
+// Menu presentation order is intentionally independent from the native HUD slot order.
+// Never reorder g_hudComponents: those indices are part of Dynamic HUD's runtime/settings contract.
+static constexpr u32 kF4SEMFNormalDisplayOrder[kNormalHUDObjectCount]={
+    23u,28u,24u,19u,20u,12u,10u,7u,25u,11u,
+    26u,27u,4u,16u,13u,17u,0u,1u,21u,29u,
+    2u,3u,14u,18u,15u,8u,22u,5u,9u,6u
+};
+static_assert((u32)(sizeof(kF4SEMFNormalDisplayOrder)/sizeof(kF4SEMFNormalDisplayOrder[0]))==kNormalHUDObjectCount,
+              "F4SE Menu Framework display order must cover every normal HUD object");
+
+static const char* f4semf_custom_sort_name(const CustomElementSettings&e){
+    return e.name[0]?e.name:e.fileName;
+}
+static void f4semf_sort_custom_view(){
+    // Sort only the UI snapshot. Runtime CustomElements keep their existing deterministic file order.
+    for(u32 i=1u;i<g_f4semfViewCustom.count;++i){
+        CustomElementSettings hold=g_f4semfViewCustom.entries[i];
+        u32 j=i;
+        while(j>0u&&str_icompare(f4semf_custom_sort_name(g_f4semfViewCustom.entries[j-1u]),f4semf_custom_sort_name(hold))>0){
+            g_f4semfViewCustom.entries[j]=g_f4semfViewCustom.entries[j-1u];
+            --j;
+        }
+        g_f4semfViewCustom.entries[j]=hold;
+    }
+}
+
+static const char* kF4SEMFTriggerLabels[kConfigurableTriggerCount]={
+    "Weapon Drawn","Weapon Holstered","Aiming","Sprinting","Sneaking","Combat","VATS",
+    "First Person","Third Person","Low Health","Low Action Points","Activate","Command",
+    "Radiation Exposure","Power Armor"
+};
+static_assert((u32)(sizeof(kF4SEMFTriggerLabels)/sizeof(kF4SEMFTriggerLabels[0]))==kConfigurableTriggerCount,
+              "F4SE Menu Framework trigger labels must track native trigger metadata");
+
+static void f4semf_text(const char*text){if(g_f4semfTextUnformatted&&text)g_f4semfTextUnformatted(text,0);}
+static bool f4semf_button(const char*label){return g_f4semfButton&&g_f4semfButton(label,{0.0f,0.0f});}
+
+static void f4semf_make_label(char*out,SIZE_T cap,const char*visible,u32 unique){
+    if(!out||cap<2u)return;
+    SIZE_T p=0;append_text_cap(out,cap,&p,visible?visible:"");
+    append_text_cap(out,cap,&p,"##dh");append_u64_cap(out,cap,&p,unique);
+}
+static void f4semf_sanitize_path_component(const char*src,char*out,SIZE_T cap){
+    if(!out||cap<2u)return;SIZE_T p=0;
+    for(SIZE_T n=0;src&&src[n]&&p+1u<cap;++n){
+        char c=src[n];
+        if(c=='/'||c=='\\')append_char_cap(out,cap,&p,'&');
+        else append_char_cap(out,cap,&p,c);
+    }
+}
+static bool f4semf_user_settings_path(char*out,SIZE_T cap){
+    if(!out||cap<2u)return false;
+    char dir[1024]={};
+    if(!build_game_file_path("Data\\MCM\\Settings",dir,sizeof(dir)))return false;
+    CreateDirectoryA(dir,0);
+    return build_game_file_path("Data\\MCM\\Settings\\DynamicHUD.ini",out,cap);
+}
+static bool f4semf_custom_settings_path(u32 index,char*out,SIZE_T cap){
+    if(!out||cap<2u||index>=g_f4semfViewCustom.count)return false;
+    char rel[768]={};SIZE_T p=0;
+    append_text_cap(rel,sizeof(rel),&p,"Data\\MCM\\Config\\DynamicHUD\\CustomElements\\");
+    append_text_cap(rel,sizeof(rel),&p,g_f4semfViewCustom.entries[index].fileName);
+    return build_game_file_path(rel,out,cap);
+}
+static void f4semf_reload_view(bool stage){
+    HUDSettings next=read_settings_from_disk();
+    read_custom_elements_from_disk(&g_f4semfReloadCustom);
+    g_f4semfViewSettings=next;
+    memcpy(&g_f4semfViewCustom,&g_f4semfReloadCustom,sizeof(g_f4semfViewCustom));
+    f4semf_sort_custom_view();
+    atomic_store_long(&g_f4semfViewValid,1);
+    atomic_store_long(&g_f4semfViewDirty,0);
+    if(stage)stage_settings(next,g_f4semfReloadCustom);
+}
+static void f4semf_ensure_view(){
+    if(atomic_load_long(&g_f4semfViewValid)==0||atomic_exchange_long(&g_f4semfViewDirty,0)!=0)f4semf_reload_view(false);
+}
+static bool f4semf_write_setting(u32 kind,u32 index,const char*key,const char*value){
+    if(!key||!value)return false;
+    char file[1024]={};const char*section=0;
+    if(kind==0u){if(!f4semf_user_settings_path(file,sizeof(file)))return false;section="General";}
+    else if(kind==1u){if(index>=kHUDObjectCount||!f4semf_user_settings_path(file,sizeof(file)))return false;section=kSettingSections[index];}
+    else if(kind==2u){if(!f4semf_custom_settings_path(index,file,sizeof(file)))return false;section="CustomHUD";}
+    else return false;
+    if(!WritePrivateProfileStringA(section,key,value,file)){
+        if(debug_errors_enabled())error_log_line("[F4SEMenuFramework] setting write failed.");
+        return false;
+    }
+    f4semf_reload_view(true);
+    return true;
+}
+static bool f4semf_write_bool(u32 kind,u32 index,const char*key,bool value){
+    return f4semf_write_setting(kind,index,key,value?"1":"0");
+}
+static bool f4semf_write_u32(u32 kind,u32 index,const char*key,u32 value){
+    char b[32]={};SIZE_T p=0;append_u64_cap(b,sizeof(b),&p,value);
+    return f4semf_write_setting(kind,index,key,b);
+}
+static bool f4semf_write_hotkey(u32 kind,u32 index,u32 key,u32 mods){
+    if(key==0u)return f4semf_write_setting(kind,index,"sHotkey","");
+    char b[48]={};SIZE_T p=0;append_u64_cap(b,sizeof(b),&p,key);
+    if(mods&kHotkeyModMask){append_char_cap(b,sizeof(b),&p,',');append_u64_cap(b,sizeof(b),&p,mods&kHotkeyModMask);}
+    return f4semf_write_setting(kind,index,"sHotkey",b);
+}
+static void f4semf_process_capture_result(){
+    if(_InterlockedExchange(&g_f4semfCapturedReady,0)==0)return;
+    long kind=_InterlockedCompareExchange(&g_f4semfCapturedKind,0,0);
+    long index=_InterlockedCompareExchange(&g_f4semfCapturedIndex,0,0);
+    long key=_InterlockedCompareExchange(&g_f4semfCapturedKey,0,0);
+    long mods=_InterlockedCompareExchange(&g_f4semfCapturedMods,0,0);
+    if((kind==1||kind==2)&&index>=0&&key>0&&key<=255)f4semf_write_hotkey((u32)kind,(u32)index,(u32)key,(u32)mods);
+}
+static void f4semf_draw_hotkey(const HotkeyBinding&hotkey,u32 kind,u32 index,u32 unique){
+    char status[160]={};SIZE_T p=0;append_text(status,&p,"Hotkey: ");
+    if(!hotkey.bound)append_text(status,&p,"Unbound");
+    else{
+        append_text(status,&p,"Key ");append_u64(status,&p,hotkey.keycode);
+        if(hotkey.modifiers&kHotkeyModShift)append_text(status,&p," + Shift");
+        if(hotkey.modifiers&kHotkeyModCtrl)append_text(status,&p," + Ctrl");
+        if(hotkey.modifiers&kHotkeyModAlt)append_text(status,&p," + Alt");
+    }
+    f4semf_text(status);
+    char captureLabel[96]={},clearLabel[96]={};
+    f4semf_make_label(captureLabel,sizeof(captureLabel),"Capture hotkey",unique);
+    f4semf_make_label(clearLabel,sizeof(clearLabel),"Clear",unique+1000u);
+    if(f4semf_button(captureLabel)){
+        _InterlockedExchange(&g_f4semfCapturedReady,0);
+        _InterlockedExchange(&g_f4semfCaptureIndex,(long)index);
+        _InterlockedExchange(&g_f4semfCaptureKind,(long)kind);
+    }
+    if(g_f4semfSameLine)g_f4semfSameLine(0.0f,8.0f);
+    if(f4semf_button(clearLabel)){
+        _InterlockedExchange(&g_f4semfCaptureKind,0);
+        _InterlockedExchange(&g_f4semfCaptureIndex,-1);
+        f4semf_write_hotkey(kind,index,0u,0u);
+    }
+    if(_InterlockedCompareExchange(&g_f4semfCaptureKind,0,0)==(long)kind&&
+       _InterlockedCompareExchange(&g_f4semfCaptureIndex,0,0)==(long)index)
+        f4semf_text("Press the desired key combination. Shift/Ctrl/Alt are supported.");
+}
+static void f4semf_render_policy(u32 kind,u32 index,ElementSettings&cfg,const HotkeyBinding&hotkey,u32 uniqueBase){
+    bool controlled=cfg.controlMode!=kControlOff;char label[128]={};
+    f4semf_make_label(label,sizeof(label),"Control",uniqueBase+1u);
+    if(g_f4semfCheckbox(label,&controlled))f4semf_write_bool(kind,index,"bControl",controlled);
+
+    g_f4semfBeginDisabled(!controlled);
+    bool automatic=cfg.automatic;
+    f4semf_make_label(label,sizeof(label),"Automatic",uniqueBase+2u);
+    if(g_f4semfCheckbox(label,&automatic))f4semf_write_bool(kind,index,"bAutomatic",automatic);
+
+    int mode=0;
+    if(automatic){
+        mode=cfg.controlMode==kControlHideShow?1:0;const char* items[]={"HIDE","HIDE / SHOW"};
+        f4semf_make_label(label,sizeof(label),"Mode",uniqueBase+3u);
+        if(g_f4semfCombo(label,&mode,items,2,-1))f4semf_write_u32(kind,index,"iMode",(u32)(mode<0?0:mode));
+    }else{
+        mode=(int)cfg.permanentVisibility;const char* items[]={"ALWAYS HIDE","ALWAYS SHOW"};
+        f4semf_make_label(label,sizeof(label),"Mode",uniqueBase+4u);
+        if(g_f4semfCombo(label,&mode,items,2,-1))f4semf_write_u32(kind,index,"iAlways",(u32)(mode<0?0:mode));
+    }
+
+    int delay=(int)cfg.hideDelaySeconds;
+    f4semf_make_label(label,sizeof(label),"Hide Delay (seconds)",uniqueBase+5u);
+    if(g_f4semfSliderInt(label,&delay,0,60,"%d",0))f4semf_write_u32(kind,index,"iHideDelay",(u32)(delay<0?0:delay));
+    f4semf_draw_hotkey(hotkey,kind,index,uniqueBase+6u);
+
+    g_f4semfBeginDisabled(!automatic);
+    g_f4semfSeparatorText("Show While");
+    for(u32 n=0;n<kConfigurableTriggerCount;++n){
+        const ConfigurableTriggerMetadata&trigger=kConfigurableTriggers[n];
+        bool active=(cfg.triggerMask&trigger.bit)!=0u;
+        f4semf_make_label(label,sizeof(label),kF4SEMFTriggerLabels[n],uniqueBase+20u+n);
+        if(g_f4semfCheckbox(label,&active))f4semf_write_bool(kind,index,trigger.settingKey,active);
+    }
+    g_f4semfEndDisabled();
+    g_f4semfEndDisabled();
+}
+static void __stdcall f4semf_render_general(){
+    f4semf_ensure_view();f4semf_process_capture_result();HUDSettings&s=g_f4semfViewSettings;
+    g_f4semfSeparatorText("General");
+    bool enabled=s.enabled;if(g_f4semfCheckbox("Enable Dynamic HUD",&enabled))f4semf_write_bool(0u,0u,"bEnabled",enabled);
+    int hp=(int)s.lowHealthThresholdPct;if(g_f4semfSliderInt("Low Health Threshold",&hp,0,100,"%d%%",0))f4semf_write_u32(0u,0u,"iLowHealthThreshold",(u32)(hp<0?0:hp));
+    int ap=(int)s.lowAPThresholdPct;if(g_f4semfSliderInt("Low AP Threshold",&ap,0,100,"%d%%",0))f4semf_write_u32(0u,0u,"iLowAPThreshold",(u32)(ap<0?0:ap));
+
+    g_f4semfSeparatorText("Button Hints");
+    bool hide=s.hideButtonHints;if(g_f4semfCheckbox("Hide Button Hints",&hide))f4semf_write_bool(0u,0u,"bHideButtonHints",hide);
+    g_f4semfBeginDisabled(!hide);
+    bool pip=s.hideButtonHintsPipBoy;if(g_f4semfCheckbox("Pip-Boy",&pip))f4semf_write_bool(0u,0u,"bHideButtonHintsPipBoy",pip);
+    bool work=s.hideButtonHintsWorkbench;if(g_f4semfCheckbox("Workbench",&work))f4semf_write_bool(0u,0u,"bHideButtonHintsWorkbench",work);
+    bool vats=s.hideButtonHintsVATS;if(g_f4semfCheckbox("VATS",&vats))f4semf_write_bool(0u,0u,"bHideButtonHintsVATS",vats);
+    bool menus=s.hideButtonHintsMenus;if(g_f4semfCheckbox("Menus",&menus))f4semf_write_bool(0u,0u,"bHideButtonHintsMenus",menus);
+    g_f4semfEndDisabled();
+
+    g_f4semfSeparatorText("Custom HUD");
+    f4semf_text("Run discovery while the modded HUD elements you want are visible.");
+    if(f4semf_button("Discover Modded HUD Elements"))_InterlockedExchange(&g_customDiscoveryRequested,1);
+
+    g_f4semfSeparatorText("Diagnostics");
+    int debug=(int)s.debugLog;const char* debugItems[]={"Off","Errors","Verbose"};
+    if(g_f4semfCombo("Debug Log",&debug,debugItems,3,-1))f4semf_write_u32(0u,0u,"iDebugLog",(u32)(debug<0?0:debug));
+    bool perf=s.performanceTelemetry;if(g_f4semfCheckbox("Performance Telemetry",&perf))f4semf_write_bool(0u,0u,"bPerformanceTelemetry",perf);
+}
+static void f4semf_render_element_page(u32 slot){
+    f4semf_ensure_view();f4semf_process_capture_result();if(slot>=kHUDObjectCount)return;
+    g_f4semfSeparatorText(hud_object_name(slot));
+    f4semf_render_policy(1u,slot,g_f4semfViewSettings.elements[slot],g_f4semfViewSettings.hotkeys[slot],10000u+slot*100u);
+}
+template<u32 Slot> static void __stdcall f4semf_element_thunk(){f4semf_render_element_page(Slot);}
+static void __stdcall f4semf_render_custom(){
+    f4semf_ensure_view();f4semf_process_capture_result();
+    if(g_f4semfViewCustom.count==0u){
+        f4semf_text("No CustomElements INIs are currently configured.");
+        f4semf_text("Use General > Discover Modded HUD Elements while the desired HUD is visible.");
+        return;
+    }
+    for(u32 n=0;n<g_f4semfViewCustom.count;++n){
+        CustomElementSettings&e=g_f4semfViewCustom.entries[n];
+        g_f4semfSeparatorText(e.name[0]?e.name:e.fileName);
+        char target[900]={};SIZE_T p=0;append_text(target,&p,"Target: ");append_text(target,&p,e.menu);append_text(target,&p," / ");append_text(target,&p,e.path);
+        f4semf_text(target);
+        f4semf_render_policy(2u,n,e.policy,e.hotkey,30000u+n*100u);
+    }
+}
+static F4SEMFRenderFn g_f4semfElementRenderers[kHUDObjectCount]={
+    &f4semf_element_thunk<0>,&f4semf_element_thunk<1>,&f4semf_element_thunk<2>,&f4semf_element_thunk<3>,&f4semf_element_thunk<4>,
+    &f4semf_element_thunk<5>,&f4semf_element_thunk<6>,&f4semf_element_thunk<7>,&f4semf_element_thunk<8>,&f4semf_element_thunk<9>,
+    &f4semf_element_thunk<10>,&f4semf_element_thunk<11>,&f4semf_element_thunk<12>,&f4semf_element_thunk<13>,&f4semf_element_thunk<14>,
+    &f4semf_element_thunk<15>,&f4semf_element_thunk<16>,&f4semf_element_thunk<17>,&f4semf_element_thunk<18>,&f4semf_element_thunk<19>,
+    &f4semf_element_thunk<20>,&f4semf_element_thunk<21>,&f4semf_element_thunk<22>,&f4semf_element_thunk<23>,&f4semf_element_thunk<24>,
+    &f4semf_element_thunk<25>,&f4semf_element_thunk<26>,&f4semf_element_thunk<27>,&f4semf_element_thunk<28>,&f4semf_element_thunk<29>,
+    &f4semf_element_thunk<30>,&f4semf_element_thunk<31>,&f4semf_element_thunk<32>,&f4semf_element_thunk<33>,&f4semf_element_thunk<34>,
+    &f4semf_element_thunk<35>,&f4semf_element_thunk<36>
+};
+static_assert((u32)(sizeof(g_f4semfElementRenderers)/sizeof(g_f4semfElementRenderers[0]))==kHUDObjectCount,
+              "F4SE Menu Framework renderer table must cover every logical HUD object");
+static bool f4semf_resolve_exports(HMODULE module){
+    if(!module)return false;
+    g_f4semfAddSectionItem=(F4SEMFAddSectionItemFn)GetProcAddress(module,"AddSectionItem");
+    g_f4semfCheckbox=(F4SEMFCheckboxFn)GetProcAddress(module,"igCheckbox");
+    g_f4semfSliderInt=(F4SEMFSliderIntFn)GetProcAddress(module,"igSliderInt");
+    g_f4semfCombo=(F4SEMFComboFn)GetProcAddress(module,"igCombo_Str_arr");
+    g_f4semfSeparatorText=(F4SEMFSeparatorTextFn)GetProcAddress(module,"igSeparatorText");
+    g_f4semfTextUnformatted=(F4SEMFTextUnformattedFn)GetProcAddress(module,"igTextUnformatted");
+    g_f4semfButton=(F4SEMFButtonFn)GetProcAddress(module,"igButton");
+    g_f4semfSameLine=(F4SEMFSameLineFn)GetProcAddress(module,"igSameLine");
+    g_f4semfBeginDisabled=(F4SEMFBeginDisabledFn)GetProcAddress(module,"igBeginDisabled");
+    g_f4semfEndDisabled=(F4SEMFEndDisabledFn)GetProcAddress(module,"igEndDisabled");
+    return g_f4semfAddSectionItem&&g_f4semfCheckbox&&g_f4semfSliderInt&&g_f4semfCombo&&
+           g_f4semfSeparatorText&&g_f4semfTextUnformatted&&g_f4semfButton&&g_f4semfSameLine&&
+           g_f4semfBeginDisabled&&g_f4semfEndDisabled;
+}
+static bool f4semf_try_register(){
+    long state=atomic_load_long(&g_f4semfFrontendState);if(state==1)return true;if(state<0)return false;
+    HMODULE framework=GetModuleHandleA("F4SEMenuFramework.dll");
+    if(!framework)framework=GetModuleHandleA("F4SEMenuFramework");
+    if(!framework)return false;
+    if(!f4semf_resolve_exports(framework)){
+        atomic_store_long(&g_f4semfFrontendState,-1);
+        error_log_line("[F4SEMenuFramework] DLL found but required exports are missing; native frontend disabled.");
+        return false;
+    }
+    f4semf_reload_view(false);
+    g_f4semfAddSectionItem("Dynamic HUD/General",&f4semf_render_general);
+    for(u32 order=0;order<kNormalHUDObjectCount;++order){
+        u32 slot=kF4SEMFNormalDisplayOrder[order];
+        char component[192]={};f4semf_sanitize_path_component(g_hudComponents[slot].name,component,sizeof(component));
+        char path[320]={};SIZE_T p=0;append_text(path,&p,"Dynamic HUD/HUD Elements/");append_text(path,&p,component);
+        g_f4semfAddSectionItem(path,g_f4semfElementRenderers[slot]);
+    }
+    for(u32 group=0;group<kPAGroupCount;++group){
+        const char*display=kPAGroupDisplayNames[group]+14u;
+        char component[192]={};f4semf_sanitize_path_component(display,component,sizeof(component));
+        char path[320]={};SIZE_T p=0;append_text(path,&p,"Dynamic HUD/Power Armor/");append_text(path,&p,component);
+        g_f4semfAddSectionItem(path,g_f4semfElementRenderers[kFirstPAGroupSlot+group]);
+    }
+    g_f4semfAddSectionItem("Dynamic HUD/Custom HUD Elements",&f4semf_render_custom);
+    atomic_store_long(&g_f4semfFrontendState,1);
+    verbose_log_line("[F4SEMenuFramework] native frontend=READY; MCM remains available and both frontends share DynamicHUD INI settings.");
+    return true;
+}
 
 static __declspec(noinline) bool prepare_vats_menu_name_cold(){
     if(g_vatsMenuNameReady&&g_vatsMenuName.data)return true;
@@ -4498,6 +4847,8 @@ static bool install_hook_backend(){
 }
 static void request_lifecycle_reset(const char* reason,bool suspend){
     if(suspend)lifecycle_suspend_store_release(1);
+    _InterlockedExchange(&g_f4semfCaptureKind,0);
+    _InterlockedExchange(&g_f4semfCaptureIndex,-1);
     reset_hotkey_trigger_states();
     atomic_store_long(&g_lifecycleResetRequested,1);
     if(debug_verbose_enabled()){
@@ -4511,6 +4862,9 @@ static void request_lifecycle_reset(const char* reason,bool suspend){
 static void OnF4SEMessage(F4SEMessagingInterface::Message* message){
     if(!message)return;
     switch(message->type){
+        case kMessage_PostLoad:
+        case kMessage_PostPostLoad:
+            f4semf_try_register();break;
         case kMessage_PreLoadGame:
             drain_log_queue_sync();flush_log_file_sync();request_lifecycle_reset("PreLoadGame",true);break;
         case kMessage_PostLoadGame:

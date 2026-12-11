@@ -1,6 +1,7 @@
 LIBRARY KERNEL32.dll
 EXPORTS
     GetModuleHandleA
+    GetProcAddress
     GetModuleFileNameA
     GetModuleFileNameW
     GetLastError
@@ -22,6 +23,7 @@ EXPORTS
     QueryPerformanceFrequency
     GetPrivateProfileIntA
     GetPrivateProfileStringA
+    WritePrivateProfileStringA
     FindFirstChangeNotificationA
     FindNextChangeNotification
     FindCloseChangeNotification
