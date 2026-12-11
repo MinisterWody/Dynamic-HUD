@@ -101,6 +101,7 @@ static const char*debug_level_name(DebugLogLevel v){return v==DebugLogLevel::Off
 
 extern "C" {
 __declspec(dllimport) HMODULE WINAPI GetModuleHandleA(const char* name);
+__declspec(dllimport) void* WINAPI GetProcAddress(HMODULE module,const char* name);
 __declspec(dllimport) DWORD WINAPI GetModuleFileNameA(HMODULE module, char* path, DWORD size);
 __declspec(dllimport) DWORD WINAPI GetModuleFileNameW(HMODULE module, wchar_t* path, DWORD size);
 __declspec(dllimport) DWORD WINAPI GetLastError(void);
@@ -122,6 +123,7 @@ __declspec(dllimport) BOOL WINAPI QueryPerformanceCounter(s64* value);
 __declspec(dllimport) BOOL WINAPI QueryPerformanceFrequency(s64* value);
 __declspec(dllimport) u32 WINAPI GetPrivateProfileIntA(const char* section,const char* key,s32 defaultValue,const char* fileName);
 __declspec(dllimport) DWORD WINAPI GetPrivateProfileStringA(const char* section,const char* key,const char* defaultValue,char* returnedString,DWORD size,const char* fileName);
+__declspec(dllimport) BOOL WINAPI WritePrivateProfileStringA(const char* section,const char* key,const char* value,const char* fileName);
 __declspec(dllimport) HANDLE WINAPI FindFirstChangeNotificationA(const char* path,BOOL watchSubtree,DWORD notifyFilter);
 __declspec(dllimport) BOOL WINAPI FindNextChangeNotification(HANDLE changeHandle);
 __declspec(dllimport) BOOL WINAPI FindCloseChangeNotification(HANDLE changeHandle);
@@ -180,6 +182,8 @@ struct F4SEMessagingInterface {
     bool (*Dispatch)(u32 sender,u32 messageType,void* data,u32 dataLen,const char* receiver);
     void* (*GetEventDispatcher)(u32 dispatcherId);
 };
+static constexpr u32 kMessage_PostLoad=0u;
+static constexpr u32 kMessage_PostPostLoad=1u;
 static constexpr u32 kMessage_PreLoadGame=2u;
 static constexpr u32 kMessage_PostLoadGame=3u;
 static constexpr u32 kMessage_PreSaveGame=4u;
@@ -1130,6 +1134,7 @@ static volatile long g_hotkeyActive[kHUDObjectCount]={};
 static volatile long g_hotkeyPolicyDirty=0;
 static volatile long g_hotkeyInputRegistered=0;
 static volatile long g_customDiscoveryRequested=0;
+static volatile long g_f4semfViewDirty=1;
 static void* g_menuControls=0;
 static u32 g_requiredTriggerMask=0u;
 static u64 g_policyChanges=0;
@@ -1789,6 +1794,7 @@ static __declspec(noinline) void consume_pending_settings(){
     publish_hotkey_bindings(g_settings,g_customSettings,false);
     ++g_perfSettingsCommits;
     reset_policies_for_settings_change();
+    atomic_store_long(&g_f4semfViewDirty,1);
     if(!wasVerbose&&willVerbose)log_settings_snapshot("[Settings] applied",g_settings,g_customSettings);
 }
 static constexpr DWORD kWaitObject0=0u;
@@ -1834,6 +1840,18 @@ static bool start_settings_watcher(){
     verbose_log_line("[Settings] MCM directory watcher active; setting-file I/O isolated from HUD/gameplay paths.");
     return true;
 }
+
+// Optional F4SE Menu Framework hotkey-capture bridge.
+// The framework UI requests capture; the existing Fallout input handler records the next physical
+// keyboard press into atomics. Disk I/O remains on the menu-render path, never on gameplay input.
+static volatile long g_f4semfFrontendState=0; // 0=not registered, 1=ready, -1=framework present but incompatible
+static volatile long g_f4semfCaptureKind=0;   // 0=none, 1=built-in HUD object, 2=CustomElement
+static volatile long g_f4semfCaptureIndex=-1;
+static volatile long g_f4semfCapturedReady=0;
+static volatile long g_f4semfCapturedKind=0;
+static volatile long g_f4semfCapturedIndex=-1;
+static volatile long g_f4semfCapturedKey=0;
+static volatile long g_f4semfCapturedMods=0;
 
 // Native hotkey input stays entirely on the cached gameplay-input path.
 // MCM keyinput controls only capture/store per-object key-code strings in DynamicHUD.ini;
@@ -1902,6 +1920,21 @@ static void __fastcall hotkey_on_button(void*,const RawButtonEvent* event){
     if(key==0u||key>kMaxKeyboardKeyCode)return;
     if(event->value==0.0f||event->heldDownSecs!=0.0f)return; // initial press only
     u32 mods=current_hotkey_modifiers();
+
+    long captureKind=_InterlockedCompareExchange(&g_f4semfCaptureKind,0,0);
+    if(captureKind!=0){
+        if(is_hotkey_shift_code(key)||is_hotkey_ctrl_code(key)||is_hotkey_alt_code(key))return;
+        long captureIndex=_InterlockedExchange(&g_f4semfCaptureIndex,-1);
+        captureKind=_InterlockedExchange(&g_f4semfCaptureKind,0);
+        if(captureKind!=0&&captureIndex>=0){
+            _InterlockedExchange(&g_f4semfCapturedKind,captureKind);
+            _InterlockedExchange(&g_f4semfCapturedIndex,captureIndex);
+            _InterlockedExchange(&g_f4semfCapturedKey,(long)key);
+            _InterlockedExchange(&g_f4semfCapturedMods,(long)(mods&kHotkeyModMask));
+            _InterlockedExchange(&g_f4semfCapturedReady,1);
+        }
+        return;
+    }
 
     // Discovery uses a normal MCM hotkey registration. MCM owns assignment/conflict handling; this native
     // handler only consumes the cached registration during gameplay. A matching discovery press is reserved
@@ -2343,6 +2376,7 @@ static __declspec(noinline) void custom_discovery_run_once(){
     char (&message)[32768]=g_customDiscoveryMessageBuffer;memset(message,0,sizeof(message));SIZE_T mp=0;append_text(message,&mp,"Created INI files:\n\n");
     u32 written=0;if(count&&custom_make_directories()){for(u32 i=0;i<count;++i){if(custom_candidate_configured(g_customDiscoveryScratch[i]))continue;char created[320]={};if(custom_write_candidate_ini(g_customDiscoveryScratch[i],created,sizeof(created))){++written;append_text(message,&mp,created);append_char_cap(message,sizeof(message),&mp,'\n');}}}else if(count){log_line("[CustomHUD] discovery found candidates but could not prepare Data\\MCM\\Config\\DynamicHUD\\CustomElements.");}
     if(!written)append_text(message,&mp,"None");
+    if(written)atomic_store_long(&g_f4semfViewDirty,1);
     QueryPerformanceCounter(&end);u64 us=(g_qpcFreq>0&&end>=start)?(u64)(((end-start)*1000000LL)/g_qpcFreq):0u;char b[900];SIZE_T p=0;append_text(b,&p,"[CustomHUD] one-shot discovery complete menus=");append_u64(b,&p,menus);append_text(b,&p," candidates=");append_u64(b,&p,count);append_text(b,&p," filesWritten=");append_u64(b,&p,written);append_text(b,&p," elapsedUs=");append_u64(b,&p,us);append_text(b,&p,". Discovery is now idle.");line_end(b,&p);log_raw(b);
     if(custom_discovery_show_results(message)&&debug_verbose_enabled()){char mb[240];SIZE_T m=0;append_text(mb,&m,"[CustomHUD] discovery result message queued filesWritten=");append_u64(mb,&m,written);line_end(mb,&m);log_raw(mb);}
 }
